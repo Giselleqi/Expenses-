@@ -7,18 +7,18 @@
 <style>
   :root {
     color-scheme: light;
-    --bg: #ffffff; --fg: #111111; --muted: #666666; --faint: #aaaaaa;
-    --border: #dddddd; --field: #ffffff; --btn: #efefef; --over: #cc0000; --ok: #1a8f4c; --track: #eeeeee;
+    --bg: #fcfaf4; --fg: #111111; --muted: #6b655a; --faint: #a39b8b; --title: #000000;
+    --border: #e6dfcd; --field: #ffffff; --btn: #f4efe1; --over: #cc0000; --ok: #1a8f4c; --track: #e3dac3;
   }
   :root[data-theme="dark"] {
     color-scheme: dark;
-    --bg: #1b1b1f; --fg: #eeeeee; --muted: #a0a0a8; --faint: #666670;
+    --bg: #1b1b1f; --fg: #eeeeee; --muted: #a0a0a8; --faint: #666670; --title: #eeeeee;
     --border: #3a3a42; --field: #26262c; --btn: #33333b; --over: #ff6b6b; --ok: #4cc58a; --track: #33333b;
   }
   * { box-sizing: border-box; }
-  body { background: var(--bg); color: var(--fg); font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; }
-  h1 { text-align: center; color: #ec4899; }
-  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 28px 0 8px; }
+  body { background: var(--bg); color: var(--fg); font-family: 'Avenir Next', Avenir, 'Segoe UI', system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; }
+  h1 { text-align: center; color: var(--title); font-size: 34px; font-weight: 500; letter-spacing: .02em; }
+  h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .14em; color: var(--muted); margin: 32px 0 10px; }
   .bar { text-align: right; }
   input, select, button { background: var(--field); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; font: inherit; }
   button { background: var(--btn); padding: 8px 12px; cursor: pointer; }
@@ -43,7 +43,7 @@
   .legend .amt { margin-left: auto; color: var(--muted); white-space: nowrap; }
 
   /* budgets */
-  .budget { display: grid; grid-template-columns: 110px 1fr; gap: 4px 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .budget { display: grid; grid-template-columns: 140px 1fr; gap: 4px 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); }
   .budget .name { font-weight: 600; font-size: 14px; }
   .meter { height: 10px; background: var(--track); border-radius: 5px; overflow: hidden; }
   .meter > div { height: 100%; background: var(--ok); }
@@ -83,7 +83,7 @@
   <input type="text" id="note" placeholder="Note (optional)" autocomplete="off" style="flex: 1 1 100%">
   <label class="file">Receipt (optional)
     <input type="file" id="receipt" accept="image/*">
-    <span id="keepWrap" hidden><label><input type="checkbox" id="removeReceipt"> remove current receipt</label></span>
+    <span id="keepWrap" hidden><label><input type="checkbox" id="removeReceipt"> Remove current receipt</label></span>
   </label>
   <button type="submit" id="submit">Add</button>
   <button type="button" id="cancel" hidden>Cancel</button>
@@ -123,8 +123,11 @@
 </dialog>
 
 <script>
-  var CATEGORIES = ['Food', 'Transport', 'Housing', 'Utilities', 'Shopping', 'Health', 'Entertainment', 'Other'];
-  var COLORS = ['#e8590c', '#1c7ed6', '#7048e8', '#0ca678', '#d6336c', '#f59f00', '#15aabf', '#868e96'];
+  var CATEGORIES = ['Food', 'Transport', 'Housing', 'Utilities', 'Shopping', 'Health', 'Entertainment', 'Dad', 'Mom', 'Sibling', 'Donation', 'Other'];
+  var COLORS = ['#e8590c', '#1c7ed6', '#7048e8', '#0ca678', '#d6336c', '#f59f00', '#15aabf', '#5c3d2e', '#c2255c', '#9c36b5', '#5c940d', '#868e96'];
+  var ICONS = { Food: '🍽️', Transport: '🚗', Housing: '🏠', Utilities: '💡', Shopping: '🛍️', Health: '💊', Entertainment: '🎬', Dad: '👨', Mom: '👩', Sibling: '🧑', Donation: '💝', Other: '📦' };
+  // display only: stored data, option values and the CSV keep the plain name
+  function withIcon(c) { return ICONS[c] ? ICONS[c] + ' ' + c : c; }
   var METHODS = ['Cash', 'Credit card', 'Debit card', 'Bank transfer', 'Mobile pay'];
   var MAX_RECEIPT_PX = 1000;
 
@@ -157,7 +160,9 @@
   var expenses = [], budgets = {};
   try { expenses = JSON.parse(localStorage.getItem('expenses')) || []; } catch (e) {}
   try { budgets = JSON.parse(localStorage.getItem('budgets')) || {}; } catch (e) {}
+  if (budgets.Sis) { budgets.Sibling = budgets.Sibling || budgets.Sis; delete budgets.Sis; }
   expenses.forEach(function (x) {
+    if (x.category === 'Sis') x.category = 'Sibling'; // renamed category
     if (CATEGORIES.indexOf(x.category) < 0) x.category = 'Other';
     x.note = x.note || ''; x.receipt = x.receipt || '';
   });
@@ -177,7 +182,7 @@
 
   function fillSelect(sel, items, allLabel) {
     if (allLabel) { var a = document.createElement('option'); a.value = ''; a.textContent = allLabel; sel.appendChild(a); }
-    items.forEach(function (c) { var o = document.createElement('option'); o.value = o.textContent = c; sel.appendChild(o); });
+    items.forEach(function (c) { var o = document.createElement('option'); o.value = c; o.textContent = withIcon(c); sel.appendChild(o); });
   }
   fillSelect($('category'), CATEGORIES);
   fillSelect($('method'), METHODS);
@@ -335,7 +340,7 @@
 
       var li = document.createElement('li');
       var sw = document.createElement('span'); sw.className = 'sw'; sw.style.background = COLORS[i];
-      var nm = document.createElement('span'); nm.textContent = c;
+      var nm = document.createElement('span'); nm.textContent = withIcon(c);
       var am = document.createElement('span'); am.className = 'amt';
       am.textContent = money.format(v) + ' · ' + Math.round(v / total * 100) + '%';
       li.appendChild(sw); li.appendChild(nm); li.appendChild(am);
@@ -353,7 +358,7 @@
     box.textContent = '';
     CATEGORIES.forEach(function (c) {
       var row = document.createElement('div'); row.className = 'budget'; row.dataset.cat = c;
-      var name = document.createElement('div'); name.className = 'name'; name.textContent = c;
+      var name = document.createElement('div'); name.className = 'name'; name.textContent = withIcon(c);
       var meter = document.createElement('div'); meter.className = 'meter'; meter.appendChild(document.createElement('div'));
       var detail = document.createElement('div'); detail.className = 'detail';
       var lab = document.createElement('span'); lab.textContent = 'Budget';
@@ -406,9 +411,9 @@
         li.appendChild(im);
       }
       var main = document.createElement('div'); main.className = 'main';
-      var l1 = document.createElement('div'); l1.className = 'line1'; l1.textContent = x.note || x.category;
+      var l1 = document.createElement('div'); l1.className = 'line1'; l1.textContent = x.note || withIcon(x.category);
       var meta = document.createElement('div'); meta.className = 'meta';
-      meta.textContent = x.date + ' · ' + x.category + ' · ' + x.method;
+      meta.textContent = x.date + ' · ' + withIcon(x.category) + ' · ' + x.method;
       main.appendChild(l1); main.appendChild(meta);
       var amt = document.createElement('div'); amt.className = 'amount'; amt.textContent = money.format(x.amount);
       var act = document.createElement('div'); act.className = 'actions';
