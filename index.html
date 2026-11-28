@@ -68,6 +68,10 @@
   dialog { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; max-width: 94vw; padding: 12px; }
   dialog img { max-width: 100%; max-height: 75vh; display: block; margin: 0 auto 8px; }
   dialog::backdrop { background: rgba(0,0,0,.5); }
+  .hint { font-size: 13px; color: var(--muted); margin: 0 0 8px; }
+  #form .hint { flex: 1 1 100%; margin: 0; }
+  textarea { width: 100%; background: var(--field); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: 8px; font: 14px ui-monospace, Menlo, monospace; margin-bottom: 8px; }
+  #backupMsg { margin-top: 8px; white-space: pre-line; }
 </style>
 </head>
 <body>
@@ -85,6 +89,7 @@
     <input type="file" id="receipt" accept="image/*">
     <span id="keepWrap" hidden><label><input type="checkbox" id="removeReceipt"> Remove current receipt</label></span>
   </label>
+  <div id="ocr" class="hint" role="status">Add a receipt photo and the details are filled in for you to check.</div>
   <button type="submit" id="submit">Add</button>
   <button type="button" id="cancel" hidden>Cancel</button>
 </form>
@@ -116,6 +121,22 @@
 </div>
 <div class="filtertotal" id="filterTotal"></div>
 <ul class="items" id="list"></ul>
+
+<h2>Backup</h2>
+<p class="hint">Your expenses stay in this browser. Save a copy so you can get them back if the browser is cleared or you change phones.</p>
+<div class="row">
+  <button type="button" id="copyNote">Copy to notes</button>
+  <button type="button" id="shareNote" hidden>Share</button>
+  <button type="button" id="saveFile">Download file with receipts</button>
+</div>
+<h2>Restore</h2>
+<textarea id="noteBox" rows="5" placeholder="Paste your saved note here" aria-label="Saved note"></textarea>
+<div class="row">
+  <button type="button" id="restoreNote">Restore my expenses</button>
+  <button type="button" id="restoreFileBtn">Restore from backup file</button>
+  <input type="file" id="restoreFile" accept=".json,application/json" hidden>
+</div>
+<div class="hint" id="backupMsg" role="status"></div>
 
 <dialog id="viewer">
   <img id="viewerImg" alt="Receipt">
@@ -220,6 +241,7 @@
     $('submit').textContent = 'Add';
     $('formTitle').textContent = 'Log an expense';
     $('cancel').hidden = true; $('keepWrap').hidden = true;
+    stopReading();
   }
   $('cancel').onclick = function () { resetForm(); say(''); };
 
@@ -257,6 +279,8 @@
   };
 
   function startEdit(x) {
+    stopReading();
+    touched = {};
     editingId = x.id;
     $('amount').value = x.amount; $('date').value = x.date; $('category').value = x.category;
     $('method').value = x.method; $('note').value = x.note; $('receipt').value = '';
@@ -267,6 +291,310 @@
     $('form').scrollIntoView({ behavior: 'smooth', block: 'start' });
     $('amount').focus();
   }
+
+  // ---- receipt reading (OCR runs in this browser; the photo is not uploaded) ----
+  var OCR_SRC = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+  var OCR_HINT = $('ocr').textContent;
+  var readToken = 0;   // bumping this makes any read in progress irrelevant
+  var touched = {};    // fields the user set themselves are never overwritten
+  var ocrLoading = null;
+  ['amount', 'date', 'category', 'method', 'note'].forEach(function (id) {
+    $(id).addEventListener('input', function () { touched[id] = true; });
+    $(id).addEventListener('change', function () { touched[id] = true; });
+  });
+  function stopReading() { readToken++; touched = {}; $('ocr').textContent = OCR_HINT; }
+
+  function loadOcr() {
+    if (window.Tesseract) return Promise.resolve();
+    if (!ocrLoading) ocrLoading = new Promise(function (ok, no) {
+      var s = document.createElement('script');
+      s.src = OCR_SRC; s.onload = ok;
+      s.onerror = function () { ocrLoading = null; s.remove(); no(new Error('load')); };
+      document.head.appendChild(s);
+    });
+    return ocrLoading;
+  }
+  function ocrImage(file) {
+    return new Promise(function (ok, no) {
+      var url = URL.createObjectURL(file), img = new Image();
+      img.onerror = function () { URL.revokeObjectURL(url); no(new Error('image')); };
+      img.onload = function () {
+        var s = Math.min(2, 1800 / Math.max(img.width, img.height));
+        var c = document.createElement('canvas');
+        c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+        var g = c.getContext('2d');
+        g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url); ok(c);
+      };
+      img.src = url;
+    });
+  }
+
+  function validDate(y, m, d) {
+    var t = new Date(y, m - 1, d);
+    if (t.getFullYear() !== y || t.getMonth() !== m - 1 || t.getDate() !== d) return null;
+    var s = y + '-' + pad(m) + '-' + pad(d);
+    return y >= 2000 && s <= todayStr() ? s : null; // receipts aren't from the future
+  }
+  function dayFirst() {
+    var parts = new Intl.DateTimeFormat().formatToParts(new Date(2000, 10, 22)).map(function (p) { return p.type; });
+    return parts.indexOf('day') < parts.indexOf('month');
+  }
+  function findDate(text) {
+    var names = 'jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec', m, d;
+    function mon(s) { return names.split('|').indexOf(s.slice(0, 3).toLowerCase()) + 1; }
+    if ((m = /\b(20\d\d)[-\/.](\d{1,2})[-\/.](\d{1,2})\b/.exec(text)) && (d = validDate(+m[1], +m[2], +m[3]))) return d;
+    if ((m = new RegExp('\\b(\\d{1,2})[ -]?(' + names + ')[a-z]*[ ,.-]*(20\\d\\d|\\d\\d)\\b', 'i').exec(text)) &&
+        (d = validDate(m[3].length === 2 ? 2000 + +m[3] : +m[3], mon(m[2]), +m[1]))) return d;
+    if ((m = new RegExp('\\b(' + names + ')[a-z]*[ .]*(\\d{1,2})[ ,]+(20\\d\\d)\\b', 'i').exec(text)) &&
+        (d = validDate(+m[3], mon(m[1]), +m[2]))) return d;
+    if ((m = /\b(\d{1,2})[-\/.](\d{1,2})[-\/.](20\d\d|\d\d)\b/.exec(text))) {
+      var a = +m[1], b = +m[2], y = m[3].length === 2 ? 2000 + +m[3] : +m[3];
+      var df = a > 12 ? true : b > 12 ? false : dayFirst();
+      return validDate(y, df ? b : a, df ? a : b) || validDate(y, df ? a : b, df ? b : a);
+    }
+    return null;
+  }
+  function amountsIn(line) {
+    line = line.replace(/(\d) ?([.,]) ?(\d\d)(?!\d)/g, '$1$2$3');
+    var re = /\d{1,3}(?:,\d{3})+\.\d\d|\d+[.,]\d\d/g, m, out = [];
+    while ((m = re.exec(line))) {
+      var before = line.charAt(m.index - 1), after = line.slice(m.index + m[0].length);
+      if (/[\d.\/]/.test(before) || /^(\d|[.\/-]\d|\s?%)/.test(after)) continue; // part of a date, code or percentage
+      var s = /\.\d\d$/.test(m[0]) ? m[0].replace(/,/g, '') : m[0].replace(',', '.');
+      var v = parseFloat(s);
+      if (v > 0 && v < 1000000) out.push(v);
+    }
+    return out;
+  }
+  function findAmount(lines) {
+    var skip = /sub\s*-?\s*total|total\s*(qty|quantity|items?|savings?|discount|gst|tax|vat)\b|change|tendered|^\s*(gst|tax|vat|cash)\b/i;
+    var tiers = [/grand\s*total|amount\s*due|total\s*due|total\s*payable|net\s*total|\bnett\b/i, /\btotal\b/i];
+    for (var t = 0; t < tiers.length; t++) {
+      for (var i = lines.length - 1; i >= 0; i--) {
+        if (!tiers[t].test(lines[i]) || skip.test(lines[i])) continue;
+        var a = amountsIn(lines[i]);
+        if (!a.length && lines[i + 1] && !skip.test(lines[i + 1])) a = amountsIn(lines[i + 1]);
+        if (a.length) return a[a.length - 1];
+      }
+    }
+    var all = [];
+    lines.forEach(function (l) { if (!skip.test(l)) all = all.concat(amountsIn(l)); });
+    return all.length ? Math.max.apply(null, all) : null;
+  }
+  function firstMatch(rules, text) {
+    for (var i = 0; i < rules.length; i++) if (rules[i][1].test(text)) return rules[i][0];
+    return null;
+  }
+  function parseReceipt(text) {
+    var lines = text.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+    var shop = lines.slice(0, 6).filter(function (l) {
+      var letters = (l.match(/[A-Za-z]/g) || []).length;
+      return letters >= 3 && letters / l.length > 0.5 && !/receipt|invoice|welcome|thank you/i.test(l);
+    })[0];
+    return {
+      amount: findAmount(lines),
+      date: findDate(text),
+      category: firstMatch([
+        ['Donation', /\b(donation|charity|foundation)\b/i],
+        ['Health', /\b(pharmacy|clinic|hospital|medical|dental|guardian|watsons)\b/i],
+        ['Transport', /\b(taxi|grab ?car|uber|petrol|diesel|fuel|shell|esso|caltex|parking|metro|mrt)\b/i],
+        ['Utilities', /\b(electricity|water bill|internet|broadband|telecom|mobile plan)\b/i],
+        ['Entertainment', /\b(cinemas?|movie|karaoke|theatre|golden village)\b/i],
+        ['Food', /\b(restaurant|cafe|café|coffee|bakery|food|kitchen|pizza|burger|noodle|rice|grocer\w*|supermarket|minimart|fairprice|ntuc|starbucks|mcdonald\w*)\b/i],
+        ['Shopping', /\b(fashion|apparel|clothing|uniqlo|ikea|department store|boutique)\b/i]
+      ], text),
+      method: firstMatch([
+        ['Mobile pay', /\b(pay ?now|apple ?pay|google ?pay|grab ?pay|e-?wallet)\b/i],
+        ['Debit card', /\b(debit|nets|eftpos)\b/i],
+        ['Credit card', /\b(visa|master ?card|amex|credit)\b/i],
+        ['Bank transfer', /\b(bank transfer|giro)\b/i],
+        ['Cash', /\bcash\b/i]
+      ], text),
+      note: shop ? shop.slice(0, 60) : null
+    };
+  }
+  function fillFromReceipt(found) {
+    var filled = [];
+    [['amount', 'amount'], ['date', 'date'], ['category', 'category'], ['method', 'payment method'], ['note', 'note']].forEach(function (f) {
+      var id = f[0], v = found[id];
+      if (v === null || touched[id]) return;
+      $(id).value = id === 'amount' ? v.toFixed(2) : v;
+      filled.push(f[1]);
+    });
+    return filled;
+  }
+  $('receipt').onchange = function () {
+    var file = $('receipt').files[0], token = ++readToken;
+    if (!file || file.type.indexOf('image/') !== 0) { $('ocr').textContent = OCR_HINT; return; }
+    if (editingId) { $('ocr').textContent = 'Receipt will be attached. Your saved details are unchanged.'; return; }
+    function status(t) { if (token === readToken) $('ocr').textContent = t; }
+    var worker = null;
+    status('Reading receipt… (the first time can take a little while)');
+    loadOcr().then(function () {
+      return Tesseract.createWorker('eng', 1, { logger: function (m) {
+        if (m.status === 'recognizing text') status('Reading receipt… ' + Math.round(m.progress * 100) + '%');
+      } });
+    }).then(function (w) {
+      worker = w;
+      return ocrImage(file);
+    }).then(function (canvas) {
+      return worker.recognize(canvas);
+    }).then(function (res) {
+      worker.terminate();
+      if (token !== readToken) return;
+      var filled = fillFromReceipt(parseReceipt(res.data.text));
+      status(filled.length
+        ? 'Filled in ' + filled.join(', ') + ' from the receipt. Please check them, then press Add.'
+        : 'Could not find any details on this receipt. Please type them in.');
+    }).catch(function () {
+      if (worker) worker.terminate();
+      status('Could not read the receipt (check your internet connection). You can still type the details; the photo will be attached.');
+    });
+  };
+
+  // ---- backup and restore ----
+  function note(t) { $('backupMsg').textContent = t; }
+  function backupText() {
+    var lines = ['EXPENSE BACKUP ' + todayStr(), '', 'EXPENSES', 'date, category, payment, amount, note'];
+    expenses.slice().sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; }).forEach(function (x) {
+      lines.push([x.date, x.category, x.method, x.amount.toFixed(2), x.note.replace(/[\r\n]+/g, ' ')].join(', '));
+    });
+    lines.push('', 'BUDGETS');
+    CATEGORIES.forEach(function (c) { if (budgets[c] > 0) lines.push(c + ', ' + budgets[c]); });
+    lines.push('', 'END OF BACKUP');
+    return lines.join('\n');
+  }
+  function backupSummary() {
+    var b = Object.keys(budgets).length;
+    return expenses.length + (expenses.length === 1 ? ' expense and ' : ' expenses and ') + b + (b === 1 ? ' budget' : ' budgets');
+  }
+  $('copyNote').onclick = function () {
+    var text = backupText();
+    function manual() {
+      $('noteBox').value = text; $('noteBox').focus(); $('noteBox').select();
+      note('Could not copy automatically. The backup is selected in the box below: copy it, then paste it into your notes.');
+    }
+    if (!navigator.clipboard) return manual();
+    navigator.clipboard.writeText(text).then(function () {
+      note('Copied ' + backupSummary() + '. Paste them into your notes app. Receipt photos are not included.');
+    }, manual);
+  };
+  if (navigator.share) {
+    $('shareNote').hidden = false;
+    $('shareNote').onclick = function () {
+      navigator.share({ title: 'My expense backup', text: backupText() }).catch(function () {});
+    };
+  }
+  $('saveFile').onclick = function () {
+    var blob = new Blob([JSON.stringify({ app: 'expense-tracker', version: 1, expenses: expenses, budgets: budgets })], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'expense-backup-' + todayStr() + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    note('Saving ' + backupSummary() + ', with receipts. Keep the file somewhere private.');
+  };
+
+  function pick(list, v) {
+    v = String(v).trim().toLowerCase();
+    return list.filter(function (x) { return x.toLowerCase() === v; })[0];
+  }
+  function cleanExpense(date, category, method, amount, text) {
+    var d = /^(\d{4})-(\d\d?)-(\d\d?)$/.exec(String(date).trim());
+    if (!d) return null;
+    var t = new Date(+d[1], d[2] - 1, +d[3]);
+    var m = pick(METHODS, method), a = String(amount).trim();
+    if (t.getMonth() !== d[2] - 1 || !m || !/^\d+(\.\d{1,2})?$/.test(a) || !(+a > 0)) return null;
+    if (String(category).trim() === '') return null;
+    return {
+      id: Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+      date: d[1] + '-' + pad(+d[2]) + '-' + pad(+d[3]), category: pick(CATEGORIES, category) || 'Other',
+      method: m, amount: +a, note: String(text || '').trim(), receipt: ''
+    };
+  }
+  function parseNote(text) {
+    var out = { expenses: [], budgets: {}, bad: [], ended: false, found: false }, section = '';
+    text.split(/\r?\n/).forEach(function (raw) {
+      var line = raw.replace(/ /g, ' ').trim();
+      if (!line) return;
+      var u = line.toUpperCase();
+      if (u === 'EXPENSES' || u === 'BUDGETS') { section = u; out.found = true; return; }
+      if (u === 'END OF BACKUP') { section = ''; out.ended = true; return; }
+      if (!section || /^date\s*,/i.test(line)) return;
+      var p = line.split(',');
+      if (section === 'EXPENSES') {
+        var x = p.length >= 4 && cleanExpense(p[0], p[1], p[2], p[3], p.slice(4).join(',').trim());
+        if (x) out.expenses.push(x); else out.bad.push(line);
+      } else {
+        var c = pick(CATEGORIES, p[0]), v = parseFloat(p[1]);
+        if (p.length === 2 && c && v > 0) out.budgets[c] = v; else out.bad.push(line);
+      }
+    });
+    return out;
+  }
+  function keyOf(x) { return [x.date, x.category, x.method, x.amount.toFixed(2), x.note].join('|'); }
+  // adds what is missing; never overwrites or duplicates what is already here
+  function mergeBackup(incoming, newBudgets) {
+    var before = expenses.slice(), oldBudgets = JSON.stringify(budgets);
+    var unmatched = expenses.slice(), added = 0, receipts = 0, budgetCount = 0;
+    incoming.forEach(function (x) {
+      var i = -1;
+      unmatched.some(function (y, n) { if (y.id === x.id || keyOf(y) === keyOf(x)) { i = n; return true; } return false; });
+      if (i < 0) { expenses.push(x); added++; return; }
+      var have = unmatched.splice(i, 1)[0];
+      if (!have.receipt && x.receipt) {
+        var copy = {}; for (var k in have) copy[k] = have[k];
+        copy.receipt = x.receipt; expenses[expenses.indexOf(have)] = copy; receipts++;
+      }
+    });
+    Object.keys(newBudgets).forEach(function (c) { if (!(budgets[c] > 0)) { budgets[c] = newBudgets[c]; budgetCount++; } });
+    if (!saveAll()) {
+      expenses = before; budgets = JSON.parse(oldBudgets);
+      return 'Could not restore — browser storage is full or blocked.';
+    }
+    render();
+    return 'Restored ' + added + (added === 1 ? ' expense' : ' expenses') + ' and ' + budgetCount + (budgetCount === 1 ? ' budget' : ' budgets') +
+      (receipts ? ', and re-attached ' + receipts + (receipts === 1 ? ' receipt' : ' receipts') : '') +
+      '. ' + (incoming.length - added) + ' already here.';
+  }
+  $('restoreNote').onclick = function () {
+    var r = parseNote($('noteBox').value);
+    if (!r.found || (!r.expenses.length && !Object.keys(r.budgets).length)) {
+      note('No backup found in that text. Copy the whole note, starting at "EXPENSE BACKUP", and paste it here.');
+      return;
+    }
+    var msg = mergeBackup(r.expenses, r.budgets);
+    if (!r.ended) msg += '\nThe note looks cut off: "END OF BACKUP" is missing.';
+    if (r.bad.length) msg += '\nCould not read ' + r.bad.length + (r.bad.length === 1 ? ' line:' : ' lines:') + '\n' + r.bad.slice(0, 5).join('\n');
+    note(msg);
+  };
+  $('restoreFileBtn').onclick = function () { $('restoreFile').click(); };
+  $('restoreFile').onchange = function () {
+    var f = $('restoreFile').files[0]; if (!f) return;
+    var fr = new FileReader();
+    fr.onerror = function () { note('Could not read that file.'); };
+    fr.onload = function () {
+      var data = null;
+      try { data = JSON.parse(fr.result); } catch (e) {}
+      if (!data || data.app !== 'expense-tracker' || !Array.isArray(data.expenses)) { note('That is not an expense backup file.'); return; }
+      var list = [], skipped = 0;
+      data.expenses.forEach(function (o) {
+        var x = o && cleanExpense(o.date, o.category, o.method, o.amount, o.note);
+        if (!x) { skipped++; return; }
+        if (typeof o.id === 'string') x.id = o.id;
+        if (typeof o.receipt === 'string' && o.receipt.indexOf('data:image/') === 0) x.receipt = o.receipt;
+        list.push(x);
+      });
+      var b = {};
+      CATEGORIES.forEach(function (c) { var v = data.budgets && data.budgets[c]; if (v > 0) b[c] = +v; });
+      var msg = mergeBackup(list, b);
+      if (skipped) msg += '\n' + skipped + ' unreadable entries were skipped.';
+      note(msg);
+    };
+    fr.readAsText(f);
+    $('restoreFile').value = '';
+  };
 
   // ---- filters ----
   function filtered() {
